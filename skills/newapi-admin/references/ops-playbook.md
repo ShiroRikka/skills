@@ -1,0 +1,39 @@
+# newapi-admin 执行手册
+
+> 本文件是 `SKILL.md` 的补充：执行顺序、判定细节与红线。按需加载。
+
+## 环境
+
+```bash
+cd skills/newapi-admin
+set -a; . ./.env; set +a        # NEWAPI_BASE_URL / NEWAPI_ACCESS_TOKEN / NEWAPI_USER_ID
+python3 scripts/newapi_admin.py whoami
+```
+
+- 脚本只用 Python 标准库，无需安装依赖。
+- 凭据文件权限 600，**不要打印 token 明文**。
+
+## 判定规则
+
+1. **扫描/管理范围 = 全部已启用渠道**（`status=1`，含 openrouter/kilo/agnes）。
+2. **`:free` 渠道**：以上游 `fetch_models` 列表判定。上游含任意 `:free` 结尾模型 →
+   该渠道只能新增 `:free` 模型；非 `:free` 一律忽略不添加；已绑定的非 `:free` 模型保留不动；
+   已绑定的 `:free` 模型仍按榜单前五处理。
+3. **保底规则**：若渠道上游候选（`:free` 渠道只看 `:free`）里没有任何一个进榜单前五，
+   则不执行清空——保留（必要时添加）上游候选中 AA 智能分最高的一个；其余非达标模型照常摘除；
+   对不上 AA 分数就保留当前已绑定的模型。
+4. **model_mapping**：已有映射一律保留；上游真实 ID 与绑定名不一致（大小写/前缀/版本后缀）时，
+   用别名进 `models` + `set-mapping <id> 别名=真实ID`；`del-model` 会自动清理对应映射；
+   手工别名（如 Auto→openrouter/free）只要模型没被摘除就不动。
+
+## 应用步骤
+
+- 增删模型后 PUT 必须 **GET 全量 → 去掉 `status` → PUT**（脚本 `_put_channel` 已处理）
+- 单渠道失败记录后继续，不阻塞其它渠道
+- 改完复核：每渠道至少 1 个模型；映射无悬空条目
+
+## 红线
+
+- 不改 `priority` / `weight`（用户按畅通程度手动排好）
+- 不做测活/端到端验证（慢思考模型会拖几分钟），除非用户明确要求或排障
+- 不改渠道启用状态、不动用户/令牌/注册开关（除非用户明确要求）
