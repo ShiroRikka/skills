@@ -16,6 +16,7 @@ metadata:
 1. 拉上游: 对**全部启用渠道**逐个 GET /api/channel/fetch_models/{id}, 同时用 `channels` 与 `mapping <id>` 记录当前绑定和映射。
 2. 拉榜单: `python3 skills/newapi-admin/scripts/aa_rank.py --top 20`（解析 AA 页面数据载荷里的精确 intelligenceIndex；**全模型，含闭源**；`--open-only` 只看开放权重）。失败时用 web_extract 同一 URL 兜底。
 3. 对账（默认 `--mode cap`）: 全局统一挑选——所有启用渠道的「不同模型」加起来**不超过 `--cap`（默认 10）个**；同一模型在不同渠道/不同别名只算一个（主备线路）。选取顺序：先保底（每个渠道至少 1 个；上游对不上 AA 分数的渠道保留当前最强的 1 个），剩余名额按 AA 智能分从高到低分配。闭源/开放权重同等对待。
+   - **显示名统一**: 每个模型在所有渠道用同一个规范 ID（AA 展示名去变体后缀、空格转连字符，如 `DeepSeek-V4.1-Flash-1017`、`Muse-Ember-1.1`），各渠道用它 + `model_mapping` 指向自己上游真实 ID。这样 `/v1/models` 菜单里每个模型只出现一次，主备线路自动 failover。
    - **:free 渠道**（上游列表里含任意 `:free` 结尾模型）: 只在 `:free` 模型里匹配, 非 `:free` 一律忽略不添加; 站点已绑定的非 `:free` 模型保留不动; 已绑定的 `:free` 模型仍按前五处理。
    - **保底规则**: 若该渠道上游候选（:free 渠道只看 :free）里没有任何一个进前五, 则不执行清空——保留（必要时添加）上游候选中 AA 智能分最高的一个, 其余非达标模型照常摘除; 对不上 AA 分数就保留当前已绑定的模型。
 4. 应用: 直接跑 `python3 skills/newapi-admin/scripts/reconcile.py`（默认只出计划），确认后 `--apply` 一次执行：并发拉上游、算好目标模型、每渠道只发一次 PUT、自动清理被摘别名的 mapping。单渠道手工调整时才用 add-model/del-model/set-mapping。全程不测活。
@@ -27,7 +28,7 @@ metadata:
 - `:free` 规则: 以**上游 fetch_models 列表**判定；判定后只允许新增 `:free` 模型，具体见 SOP 第 3 步。
 - 保底规则: 任何渠道都不允许被清空，见 SOP 第 3 步。
 - 渠道优先级是用户按实际畅通程度手动排好的 (sensenova 150 > agnes 75 > modelscope 60 > AMD 40 > nvidia 30), 调整路由时尊重该顺序, 不要乱改 priority/weight。
-- 名额规则: **全局去重上限 10 个模型**（`reconcile.py --cap` 可调）。同一模型的不同写法/不同渠道只算一个；每渠道至少保留 1 个。参考分(2026-12-11): Kimi K3.1 Pro 46.6, Muse Ember 1.1 40.8, Step 5 40.4, DeepSeek V4.1 Flash 1017 32.4, Inkling 2 Small 30.7, MiniMax-M3.1-Flash 29.1, Qwen3.8-Flash-Next 28.5。
+- 名额规则: **全局去重上限 10 个模型**（`reconcile.py --cap` 可调）。同一模型的不同写法/不同渠道只算一个；每渠道至少保留 1 个；模型显示名跨渠道统一（靠 model_mapping 映射真实上游 ID）。参考分(2026-12-11): Kimi K3.1 Pro 46.6, Muse Ember 1.1 40.8, Step 5 40.4, DeepSeek V4.1 Flash 1017 32.4, Inkling 2 Small 30.7, MiniMax-M3.1-Flash 29.1, Qwen3.8-Flash-Next 28.5。
 - 配置模型时默认**不做测活/端到端验证**: 拉上游列表→对照榜单挑选→add-model→直接汇报。慢思考模型会把测试拖到几分钟, 严重拖慢配置效率。只在用户明确要求验证、或排障 ('某个模型用不了') 时才动用 test 命令。
 - 模型菜单项保留上游原名称; 上游真实 ID 与展示名不一致时用 model_mapping 别名（见 SOP 第 4 步）。手工别名（shirorikka/Auto→openrouter/free、kilo-auto/free）只要模型没被摘除就不动。
 
@@ -87,6 +88,9 @@ python3 skills/newapi-admin/scripts/reconcile.py --apply      # 一键对账 (--
 
 - 2026-12-11: 模型去重按「匹配到的 AA 模型核心」算，不是按绑定名；否则同一模型的不同写法（带/不带版本号、带前缀）会被当成多个。
 - 2026-12-11: 全局上限模式为默认（`--mode cap --cap 10`），保证 `/v1/models` 菜单不臃肿。
+
+- 2026-12-11: 显示名统一后，`models` 里放规范名、`model_mapping` 放 规范名→上游真实ID；不要往 models 里塞上游原始 ID，否则菜单会重复。
+- 2026-12-11: 判断 free 渠道的「手工别名」要看 mapping 解析后的真实 ID（Auto→xxx:free 算 free 模型，不能再当手动模型保底）。
 
 ## 官方动态
 官方 Skills 插件: QuantumNous/skills。`newapi`(用户级, 查模型/令牌/余额) 已发布; `newapi-admin`(管理员级) 2026-11 仍是'敬请期待'。本 skill 是其替代品。
