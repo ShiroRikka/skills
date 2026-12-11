@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""reconcile.py — 按 Artificial Analysis 开放权重榜单对账 New API 渠道模型。
+"""reconcile.py — 按 Artificial Analysis 智能分对账 New API 渠道模型。
 
-一条命令完成：并发拉上游 → 解析榜单 → 计算目标模型 → 输出计划（默认只读）/ 执行。
+一条命令完成：并发拉上游 → 榜单打分 → 全局去重挑选 → 输出计划（默认只读）/ 执行。
 
 用法:
-  python3 reconcile.py                # 只出计划（dry-run）
-  python3 reconcile.py --apply        # 执行增删（每渠道一次 PUT）
-  python3 reconcile.py --json         # 输出机器可读计划
-  python3 reconcile.py --top 5 --concurrency 8 --refresh
+  python3 reconcile.py                 # 只出计划（dry-run）
+  python3 reconcile.py --apply         # 执行（每渠道一次 PUT）
+  python3 reconcile.py --json          # 机器可读计划
+  python3 reconcile.py --cap 10        # 全局去重模型上限（默认 10）
+  python3 reconcile.py --mode channel  # 旧策略：每渠道取前 N（--top）
+  python3 reconcile.py --mode global   # 旧策略：全局前 N 名次
 
-规则（见 SKILL.md / references/ops-playbook.md）:
-  - 范围：全部启用渠道
-  - 榜单：AA 全模型智能分（闭源/开放权重都算），只用于给模型打分排序
-  - 每渠道：从「上游可用」模型里按 AA 分数取前 top 个（同分并列保留），闭源开放不区分
-  - :free 渠道（上游列表含任意 :free 模型）只在 :free 模型里挑，已绑定的非 :free 模型保留
-  - 上游模型都对不上 AA 分数时保持现状不动
-  - 已有 model_mapping 一律保留；摘除别名时自动清理其映射
-  --mode global 可切回旧策略：只保留全局前 top 名次里的模型
+规则:
+  - 榜单：AA 全模型精确智能分（闭源/开放同等对待）
+  - 全局去重上限 cap：所有启用渠道的「不同模型」加起来不超过 cap 个，
+    同一模型绑在多个渠道只算一个（主备线路）
+  - 每个启用渠道至少保留 1 个模型；上游模型都对不上 AA 分数时保留它当前最强的 1 个
+  - :free 渠道：上游含 :free 模型则只挑 :free 模型；已绑定的非 :free 模型（如 Auto）保留
+  - 已有 model_mapping 一律保留；摘除别名时自动清理映射
 """
 import argparse
 import concurrent.futures as cf
@@ -86,7 +87,6 @@ def all_channels():
 
 
 def pull_channel(c):
-    """并发任务：渠道详情 + 上游模型列表。"""
     cid = c["id"]
     ch = req("GET", f"/api/channel/{cid}")["data"]
     up = req("GET", f"/api/channel/fetch_models/{cid}").get("data") or []
@@ -95,80 +95,131 @@ def pull_channel(c):
     return cid, ch, [str(x) for x in up]
 
 
-def plan_channel(ch, upstream, n, aa_by_core, mode):
-    cid, name = ch["id"], ch["name"]
+def make_lookup(aa_by_core):
+    """精确 core 匹配；允许版本号后缀差异（cand 核心 + 纯数字 → AA 核心）。"""
+    keys = list(aa_by_core)
+
+    def lookup(k):
+        info = aa_by_core.get(k)
+        if info:
+            return info
+        for ak in keys:
+            if ak.startswith(k) and ak[len(k):].isdigit():
+                return aa_by_core[ak]
+            if k.startswith(ak) and k[len(ak):].isdigit():
+                return aa_by_core[ak]
+        return None
+
+    return lookup
+
+
+def make_canon(lookup):
+    def canon(x):
+        info = lookup(core(x))
+        return info["core"] if info else core(x)
+    return canon
+
+
+def prepare(ch, upstream):
     bound = split(ch.get("models"))
     mapping = parse_mapping(ch.get("model_mapping"))
-    real = lambda b: mapping.get(b, b)  # noqa: E731
     free_ch = any(u.endswith(":free") for u in upstream)
     cand = [u for u in upstream if (not free_ch or u.endswith(":free"))]
-
-    # 给候选打分（同一模型多个别名只算一个名额）
-    scored, seen = [], set()
-    for c in cand:
-        info = aa_by_core.get(core(c))
-        if not info or core(c) in seen:
-            continue
-        seen.add(core(c))
-        scored.append(info["score"] if "rank" not in info else info["score"])
-    if mode == "global":
-        picks = [c for c in cand if aa_by_core.get(core(c), {}).get("rank", 10**9) <= n]
-        # 全局模式：榜内前 n 名 ∩ 上游
-        picks = []
-        for c in cand:
-            info = aa_by_core.get(core(c))
-            if info and info.get("rank", 10**9) <= n:
-                picks.append(c)
-        # 同核心去重
-        seen2, uniq = set(), []
-        for c in picks:
-            if core(c) in seen2:
-                continue
-            seen2.add(core(c))
-            uniq.append(c)
-        picks = uniq
-    else:
-        # 渠道模式：本渠道可用模型里分数最高的前 n 个
-        ranked = []
-        for c in cand:
-            info = aa_by_core.get(core(c))
-            if info:
-                ranked.append((info["score"], c))
-        ranked.sort(key=lambda x: -x[0])
-        picks, seen2 = [], set()
-        for score, c in ranked:
-            if core(c) in seen2:
-                continue
-            seen2.add(core(c))
-            picks.append(c)
-            if len(picks) >= n:
-                break
-
-    target = []
-    for c in picks:
-        hit = next((b for b in bound if core(real(b)) == core(c)), None)
-        target.append(hit or c)
-
-    if not target:  # 上游没有任何模型能对上 AA 分数：保持现状
-        target = list(bound)
-
-    if free_ch:  # 已绑定的非 :free 模型保留
-        target = list(dict.fromkeys([b for b in bound if not b.endswith(":free")] + target))
-
-    removed = [b for b in bound if b not in target]
+    real = lambda b: mapping.get(b, b)  # noqa: E731
     return {
-        "id": cid,
-        "name": name,
-        "free": free_ch,
-        "upstream": len(upstream),
-        "before": bound,
-        "after": target,
-        "added": [x for x in target if x not in bound],
-        "removed": removed,
-        "fallback": None if picks else "无可用评分模型，保持现状",
-        "changed": target != bound,
-        "mapping": mapping,
-        "raw": ch,
+        "id": ch["id"], "name": ch["name"], "raw": ch, "bound": bound,
+        "mapping": mapping, "free": free_ch, "cand": cand, "upstream": len(upstream),
+        "real": real,
+    }
+
+
+def select_cap(chans, aa_by_core, cap):
+    """全局去重选取：先保底（每渠道至少 1 个），再按 AA 分数补满 cap。
+
+    去重的键是「匹配到的 AA 模型核心」，因此同一模型的不同别名/不同渠道写法只算一个。
+    """
+    lookup = make_lookup(aa_by_core)
+    canon = make_canon(lookup)
+    mandatory = {}  # canon -> 展示名
+    forced = set()
+
+    # 1) 必保：无分数渠道保留当前 1 个；free 渠道已绑定的非 free 模型保留
+    for c in chans:
+        if c["free"]:
+            for b in c["bound"]:
+                if not b.endswith(":free"):
+                    mandatory.setdefault(canon(b), b)
+        scored = [x for x in c["cand"] if lookup(core(x))]
+        if not scored:
+            keep = c["bound"][0] if c["bound"] else (c["cand"][0] if c["cand"] else None)
+            if keep:
+                mandatory.setdefault(canon(keep), keep)
+                forced.add(c["id"])
+
+    # 2) 全局候选按分数排序（以 AA 核心去重）
+    ranked, seen = [], set()
+    for c in chans:
+        for x in c["cand"]:
+            info = lookup(core(x))
+            if not info:
+                continue
+            k = info["core"]
+            if k in seen or k in mandatory:
+                continue
+            seen.add(k)
+            ranked.append((info["score"], k, x))
+    ranked.sort(key=lambda t: -t[0])
+
+    slots = max(0, cap - len(mandatory))
+    picked = [k for _, k, _ in ranked[:slots]]
+
+    # 3) 覆盖率兜底：有分数但一个都没选上的渠道，补它自己的最高分模型
+    def served(c, keys):
+        return [x for x in c["cand"] if canon(x) in keys]
+
+    for c in chans:
+        if c["id"] in forced or served(c, picked):
+            continue
+        scored = [(lookup(core(x))["score"], x) for x in c["cand"] if lookup(core(x))]
+        if not scored:
+            continue
+        k = canon(max(scored)[1])
+        if k not in picked:
+            picked.append(k)
+            while len(mandatory) + len(picked) > cap:
+                for drop in sorted(picked, key=lambda kk: lookup(kk)["score"] if kk in aa_by_core else 0):
+                    users = [cc for cc in chans if served(cc, {drop})]
+                    keepable = all(served(cc, set(picked) - {drop}) for cc in users)
+                    if drop != k and keepable:
+                        picked.remove(drop)
+                        break
+                else:
+                    break
+    return mandatory, picked, lookup, canon
+
+
+def plan_channel(c, selected, lookup, canon):
+    target = []
+    for k in selected:
+        hit = next((b for b in c["bound"] if canon(b) == k), None)
+        if hit:
+            target.append(hit)
+            continue
+        up_hit = next((x for x in c["cand"] if canon(x) == k), None)
+        if up_hit:
+            target.append(up_hit)
+    if c["free"]:
+        target = [b for b in c["bound"] if not b.endswith(":free")] + target
+    target = list(dict.fromkeys(target))
+    if not target:
+        target = list(c["bound"])
+    removed = [b for b in c["bound"] if b not in target]
+    return {
+        "id": c["id"], "name": c["name"], "free": c["free"],
+        "before": c["bound"], "after": target,
+        "added": [x for x in target if x not in c["bound"]],
+        "removed": removed, "changed": target != c["bound"],
+        "mapping": c["mapping"], "raw": c["raw"],
     }
 
 
@@ -179,59 +230,106 @@ def apply_plan(p):
         mp.pop(b, None)
     ch["models"] = ",".join(p["after"])
     ch["model_mapping"] = json.dumps(mp, ensure_ascii=False) if mp else ""
-    ch.pop("status", None)  # PUT 不接受 status
+    ch.pop("status", None)
     req("PUT", "/api/channel/", ch)
     return p["id"]
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--apply", action="store_true", help="实际执行（默认只出计划）")
-    ap.add_argument("--json", action="store_true", help="输出 JSON 计划")
-    ap.add_argument("--top", type=int, default=5)
-    ap.add_argument("--mode", choices=["channel", "global"], default="channel")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--mode", choices=["cap", "channel", "global"], default="cap")
+    ap.add_argument("--cap", type=int, default=10)
+    ap.add_argument("--top", type=int, default=5, help="channel/global 模式下每渠道/全局前 N")
     ap.add_argument("--concurrency", type=int, default=8)
-    ap.add_argument("--refresh", action="store_true", help="忽略榜单缓存")
+    ap.add_argument("--refresh", action="store_true")
     a = ap.parse_args()
     t0 = time.time()
 
     aa = aa_fetch(refresh=a.refresh)
     aa_by_core = {m["core"]: m for m in aa}
-    top_models = [m for m in aa if m["rank"] <= a.top]
-    print_top = top_models
+    lookup = make_lookup(aa_by_core)
 
     chs = [c for c in all_channels() if c.get("status") == 1]
     if not chs:
         die("没有启用的渠道")
 
-    results, errors = [], []
+    chans, errors = [], []
     with cf.ThreadPoolExecutor(max_workers=a.concurrency) as ex:
         futs = {ex.submit(pull_channel, c): c for c in chs}
         for f in cf.as_completed(futs):
             c = futs[f]
             try:
                 cid, ch, up = f.result()
-                results.append(plan_channel(ch, up, a.top, aa_by_core, a.mode))
+                chans.append(prepare(ch, up))
             except SystemExit:
                 errors.append(c.get("name"))
-    results.sort(key=lambda p: p["id"])
+    chans.sort(key=lambda c: c["id"])
 
-    changed = [p for p in results if p["changed"]]
-    if a.json:
-        print(json.dumps({"top": [{"rank": m["rank"], "name": m["name"], "score": m["score"]} for m in top_models],
-                          "channel_errors": errors,
-                          "plan": [{k: v for k, v in p.items() if k not in ("raw", "mapping")} for p in results]},
-                         ensure_ascii=False, indent=2))
+    canon = make_canon(lookup)
+    if a.mode == "cap":
+        mandatory, picked, lookup, canon = select_cap(chans, aa_by_core, a.cap)
+        selected = list(mandatory) + picked
+        plans = [plan_channel(c, selected, lookup, canon) for c in chans]
+    elif a.mode == "channel":
+        selected = []
+        plans = []
+        for c in chans:
+            scored = sorted(
+                ((lookup(core(x))["score"], x) for x in c["cand"] if lookup(core(x))),
+                key=lambda t: -t[0],
+            )
+            pick, seen = [], set()
+            for _, x in scored:
+                if core(x) in seen:
+                    continue
+                seen.add(core(x))
+                pick.append(core(x))
+                if len(pick) >= a.top:
+                    break
+            plans.append(plan_channel(c, pick, lookup, canon))
+        distinct = sorted({core(c["real"](m)) for c in chans for m in c["bound"]})
     else:
-        print(f"榜单前 {a.top}（全模型）: " + " / ".join(f'{m["name"]} {m["score"]}' for m in top_models))
-        print(f"模式: {'渠道内取前 %d' % a.top if a.mode=='channel' else '全局前 %d 名' % a.top} | 启用渠道 {len(results)} 个，需要变动 {len(changed)} 个" + (f"，拉取失败 {errors}" if errors else ""))
-        print("\n| 渠道 | 类型 | 改动 | 新增 | 摘除 | 备注 |")
-        print("|---|---|---|---|---|---|")
-        for p in results:
-            note = p["fallback"] or ""
+        top = [m["core"] for m in aa if m["rank"] <= a.top]
+        plans = []
+        for c in chans:
+            pick = [core(x) for x in c["cand"] if core(x) in top]
+            pick = list(dict.fromkeys(pick))
+            plans.append(plan_channel(c, pick, lookup, canon))
+        distinct = sorted({core(c["real"](m)) for c in chans for m in c["bound"]})
+
+    changed = [p for p in plans if p["changed"]]
+    final_models = sorted({canon(m) for p in plans for m in p["after"]})
+
+    if a.json:
+        print(json.dumps({
+            "mode": a.mode, "cap": a.cap, "channel_errors": errors,
+            "distinct_before": len({canon(m) for c in chans for m in c["bound"]}),
+            "distinct_after": len(final_models),
+            "plan": [{k: v for k, v in p.items() if k not in ("raw", "mapping")} for p in plans],
+        }, ensure_ascii=False, indent=2))
+    else:
+        mode_label = {"cap": f"全局去重上限 {a.cap}", "channel": f"每渠道前 {a.top}", "global": f"全局前 {a.top} 名次"}[a.mode]
+        print(f"模式: {mode_label} | 启用渠道 {len(plans)} 个，需要变动 {len(changed)} 个"
+              + (f"，拉取失败 {errors}" if errors else ""))
+        print(f"去重模型数: {len({canon(m) for c in chans for m in c['bound']})} → {len(final_models)}")
+        print("\n| 渠道 | 类型 | 改动 | 新增 | 摘除 |")
+        print("|---|---|---|---|---|")
+        for p in plans:
             print(f'| [{p["id"]}] {p["name"]} | {"FREE" if p["free"] else "普通"} | '
                   f'{len(p["before"])} → {len(p["after"])} | {", ".join(p["added"]) or "-"} | '
-                  f'{", ".join(p["removed"]) or "-"} | {note} |')
+                  f'{", ".join(p["removed"]) or "-"} |')
+        if a.mode == "cap":
+            print("\n最终模型集合（按 AA 模型去重）:")
+            by_core = {}
+            for p in plans:
+                for m in p["after"]:
+                    by_core.setdefault(canon(m), []).append(m)
+            for k, names in sorted(by_core.items()):
+                info = aa_by_core.get(k)
+                label = f'{info["name"]} {info["score"]}' if info else names[0]
+                print(f"  - {label}  ({len(set(names))} 种写法)")
 
     if a.apply and changed:
         ok, bad = [], []

@@ -16,7 +16,7 @@ python3 scripts/newapi_admin.py whoami
 ## 判定规则
 
 1. **扫描/管理范围 = 全部已启用渠道**（`status=1`，含 openrouter/kilo/agnes）。
-2. **排名口径**：AA 全模型智能分（闭源/开放权重都算）。每个渠道从上游可用模型里取前 5（同分并列），同一模型多个别名算一个名额；`--mode global` 可切回全局前 5 名次。
+2. **排名口径**：AA 全模型智能分（闭源/开放权重都算）。**全局去重上限默认 10 个模型**（`--cap`）：所有启用渠道的不同模型加起来不超过 10 个，同一模型多渠道路由/多种写法只算一个，每个渠道至少 1 个；`--mode channel|global` 可切回按渠道取前 N / 全局前 N 名次的旧策略。
 3. **`:free` 渠道**：以上游 `fetch_models` 列表判定。上游含任意 `:free` 结尾模型 →
    该渠道只能新增 `:free` 模型；非 `:free` 一律忽略不添加；已绑定的非 `:free` 模型保留不动；
    已绑定的 `:free` 模型仍按榜单前五处理。
@@ -32,7 +32,8 @@ python3 scripts/newapi_admin.py whoami
 python3 scripts/reconcile.py            # 只出计划
 python3 scripts/reconcile.py --apply    # 执行（每渠道一次 PUT）
 python3 scripts/reconcile.py --json     # 机器可读
-python3 scripts/reconcile.py --mode global --top 5   # 旧策略
+python3 scripts/reconcile.py --cap 10   # 调整全局模型上限
+python3 scripts/reconcile.py --mode channel --top 5  # 旧策略：每渠道前 5
 ```
 
 ## 应用步骤
