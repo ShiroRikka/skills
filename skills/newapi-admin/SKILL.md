@@ -14,19 +14,20 @@ metadata:
 
 ## ★ /newapi 按榜单更新 SOP
 1. 拉上游: 对**全部启用渠道**逐个 GET /api/channel/fetch_models/{id}, 同时用 `channels` 与 `mapping <id>` 记录当前绑定和映射。
-2. 拉榜单: `python3 skills/newapi-admin/scripts/aa_rank.py --top 20`（自动抓 artificialanalysis.ai 表格并按开源家族过滤）；失败时用 web_extract 同一 URL 兜底。开放权重家族: Kimi/DeepSeek/GLM/MiniMax/Step/Qwen开源款/Mistral/MiMo/Nemotron/Gemma 等。
-3. 对账: 取'榜内 ∩ 上游可用'的模型按 AA 智能分排名, 同分并列, 只保留前五名次; 同一模型的主备线路算一个名额。
+2. 拉榜单: `python3 skills/newapi-admin/scripts/aa_rank.py --top 20`（解析 AA 页面数据载荷里的精确 intelligenceIndex；**全模型，含闭源**；`--open-only` 只看开放权重）。失败时用 web_extract 同一 URL 兜底。
+3. 对账: **每个渠道从自己上游可用的模型里，按 AA 智能分取前 5 个**（同分并列保留；同一模型的多个别名算一个名额）。不再要求开放权重——闭源模型只要有分数、上游能出就算数。旧策略可用 `--mode global`（只保留全局前 5 名次）。
    - **:free 渠道**（上游列表里含任意 `:free` 结尾模型）: 只在 `:free` 模型里匹配, 非 `:free` 一律忽略不添加; 站点已绑定的非 `:free` 模型保留不动; 已绑定的 `:free` 模型仍按前五处理。
    - **保底规则**: 若该渠道上游候选（:free 渠道只看 :free）里没有任何一个进前五, 则不执行清空——保留（必要时添加）上游候选中 AA 智能分最高的一个, 其余非达标模型照常摘除; 对不上 AA 分数就保留当前已绑定的模型。
-4. 应用: 新进榜单的→ add-model; 跌出榜/上游已下架→ del-model; 上游真实 ID 与绑定名不一致（大小写/前缀/版本后缀）→ 别名进 models + `set-mapping <id> 别名=真实ID`。渠道更新=GET单渠道→改→去 status→PUT（脚本 `_put_channel` 已统一处理）。全程不测活。
-5. 汇报: 最终六强表（名次/模型/分数/线路/变动/保底）+ 每渠道增删明细 + mapping 变化。
+4. 应用: 直接跑 `python3 skills/newapi-admin/scripts/reconcile.py`（默认只出计划），确认后 `--apply` 一次执行：并发拉上游、算好目标模型、每渠道只发一次 PUT、自动清理被摘别名的 mapping。单渠道手工调整时才用 add-model/del-model/set-mapping。全程不测活。
+5. 汇报: `reconcile.py` 已输出 Markdown 计划表，agent 只需补充榜单头部变化与异常说明。
 
 ## 管辖范围 (2026-12-11 用户变更, 必须遵守)
 - 扫描与管理范围 = **全部已启用渠道**（含 7 openrouter / 8 kilo / 10 agnes），不再排除这三条。
+- 榜单口径: AA **全模型**智能分（闭源/开放权重同等对待），够用即可，不追求开放权重。
 - `:free` 规则: 以**上游 fetch_models 列表**判定；判定后只允许新增 `:free` 模型，具体见 SOP 第 3 步。
 - 保底规则: 任何渠道都不允许被清空，见 SOP 第 3 步。
 - 渠道优先级是用户按实际畅通程度手动排好的 (sensenova 150 > agnes 75 > modelscope 60 > AMD 40 > nvidia 30), 调整路由时尊重该顺序, 不要乱改 priority/weight。
-- 榜单模型名额是**全局的**: 按 AA 智能分名次只保留前五名, 同分并列一起保留 (实际 6 个)。同一名模型的主备线路算一个名额。参考分: Kimi K3.1 Pro 46, DeepSeek V4.1 Flash 1017 33, GLM-5.3 32, MiniMax-M3.1-Flash/Step-5 29, GLM-5.3-Flash 28。
+- 名额规则: **每个渠道**从上游可用模型里取 AA 分数最高的前 5 个（同分并列一起保留），同一模型的多个别名算一个名额。参考分(2026-12-11): Kimi K3.1 Pro 46.6, DeepSeek V4.1 Flash 1017 32.4, GLM-5.3-Flash 27.7, MiniMax-M3.1-Flash 29.1, Step 5 40.4(闭源)。
 - 配置模型时默认**不做测活/端到端验证**: 拉上游列表→对照榜单挑选→add-model→直接汇报。慢思考模型会把测试拖到几分钟, 严重拖慢配置效率。只在用户明确要求验证、或排障 ('某个模型用不了') 时才动用 test 命令。
 - 模型菜单项保留上游原名称; 上游真实 ID 与展示名不一致时用 model_mapping 别名（见 SOP 第 4 步）。手工别名（shirorikka/Auto→openrouter/free、kilo-auto/free）只要模型没被摘除就不动。
 
@@ -79,6 +80,9 @@ python3 skills/newapi-admin/scripts/aa_rank.py --top 20   # 开放权重榜单�
 - 2026-12-11: PUT /api/channel/ 请求体**必须去掉 status**; add-model/del-model 已统一走 `_put_channel`, 漏 pop 会返回 'Invalid parameters'。
 - 2026-12-11: `del-model` 会同步清理该别名的 model_mapping, 避免悬空映射; set-mapping 在渠道映射为空时写入空串。
 - 2026-12-11: `:free` 渠道以**上游** fetch_models 判定, 不看当前绑定; 保底规则用于避免榜单前五全不匹配时把渠道清空。
+
+- 2026-12-11: AA 页面表格分数是取整且混入闭源；**别用表格 + 家族名单猜开放权重**，直接解析页面 RSC 载荷的 `isOpenWeights` / `intelligenceIndex`（`aa_rank.py` 已实现）。
+- 2026-12-11: 新增 `scripts/reconcile.py` 一条命令完成对账（并发拉上游 + 榜单 + 目标模型 + 单次 PUT），默认 dry-run。
 
 ## 官方动态
 官方 Skills 插件: QuantumNous/skills。`newapi`(用户级, 查模型/令牌/余额) 已发布; `newapi-admin`(管理员级) 2026-11 仍是'敬请期待'。本 skill 是其替代品。

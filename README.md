@@ -8,7 +8,7 @@ Claude Code、DSH、以及其它支持该规范的 agent 可直接加载。
 
 | 技能 | 用途 | 依赖 |
 |---|---|---|
-| [`newapi-admin`](skills/newapi-admin/) | New API 中转站管理后台：按 Artificial Analysis 榜单批量调整渠道模型、渠道排障、model_mapping、用户管理 | Python 3（仅标准库） |
+| [`newapi-admin`](skills/newapi-admin/) | New API 中转站管理后台：按 Artificial Analysis 榜单批量调整渠道模型（`reconcile.py` 一条命令 dry-run / apply）、渠道排障、model_mapping、用户管理 | Python 3（仅标准库） |
 
 ## 目录结构
 
@@ -18,7 +18,8 @@ skills/
     ├── SKILL.md              # 必需：frontmatter + 触发条件 + SOP
     ├── scripts/              # 可选：可执行脚本
     │   ├── newapi_admin.py   # 管理 API 客户端
-    │   └── aa_rank.py        # 榜单抓取与排名
+    │   ├── aa_rank.py        # AA 榜单抓取与智能分排名
+    │   └── reconcile.py      # 一键对账：并发拉上游 → 算目标模型 → dry-run/apply
     └── references/           # 可选：按需加载的长文档
         └── ops-playbook.md   # 执行手册 / 红线
 ```

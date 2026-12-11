@@ -16,15 +16,24 @@ python3 scripts/newapi_admin.py whoami
 ## 判定规则
 
 1. **扫描/管理范围 = 全部已启用渠道**（`status=1`，含 openrouter/kilo/agnes）。
-2. **`:free` 渠道**：以上游 `fetch_models` 列表判定。上游含任意 `:free` 结尾模型 →
+2. **排名口径**：AA 全模型智能分（闭源/开放权重都算）。每个渠道从上游可用模型里取前 5（同分并列），同一模型多个别名算一个名额；`--mode global` 可切回全局前 5 名次。
+3. **`:free` 渠道**：以上游 `fetch_models` 列表判定。上游含任意 `:free` 结尾模型 →
    该渠道只能新增 `:free` 模型；非 `:free` 一律忽略不添加；已绑定的非 `:free` 模型保留不动；
    已绑定的 `:free` 模型仍按榜单前五处理。
-3. **保底规则**：若渠道上游候选（`:free` 渠道只看 `:free`）里没有任何一个进榜单前五，
-   则不执行清空——保留（必要时添加）上游候选中 AA 智能分最高的一个；其余非达标模型照常摘除；
-   对不上 AA 分数就保留当前已绑定的模型。
-4. **model_mapping**：已有映射一律保留；上游真实 ID 与绑定名不一致（大小写/前缀/版本后缀）时，
+4. **保底规则**：若渠道上游候选（`:free` 渠道只看 `:free`）里没有任何一个能对上 AA 分数，
+   则保持现状不动（不清空渠道）。
+5. **model_mapping**：已有映射一律保留；上游真实 ID 与绑定名不一致（大小写/前缀/版本后缀）时，
    用别名进 `models` + `set-mapping <id> 别名=真实ID`；`del-model` 会自动清理对应映射；
    手工别名（如 Auto→openrouter/free）只要模型没被摘除就不动。
+
+## 一键执行
+
+```bash
+python3 scripts/reconcile.py            # 只出计划
+python3 scripts/reconcile.py --apply    # 执行（每渠道一次 PUT）
+python3 scripts/reconcile.py --json     # 机器可读
+python3 scripts/reconcile.py --mode global --top 5   # 旧策略
+```
 
 ## 应用步骤
 
